@@ -73,3 +73,26 @@ Compared with the full gating head, the MSE is similar (median 0.15 there, 0.15 
 1. Keep the full gating head but score swaps with equal weights for the selector, so experts the gating head zeroed out still get evaluated. This targets exactly the blind spot found here, with no new hyperparameter. About 45 min.
 2. Attack the remaining local optima with exploration on the selector, using the repo's existing UCB bonus (its existing `ucb_weight` setting, no new knob). About 1 h.
 3. Stop here on the toy and set up a multi-layer or multi-dimensional comparison of split vs. joint routing. A few hours; setup to agree first.
+
+## 2026-11-30: How the selector is trained, with an example
+
+Code: `SplitRouter.update` in `src/model/router.py`.
+
+**Why it needs its own training signal.** A normal router gets gradients because its scores also set the gate weights. The selector's scores are only used to pick the top-2, and a "pick the top-2" step has no gradient. So we build a target for it: which pair should have been picked for this token?
+
+**One training step, for one token at x = -0.5**, with the target's experts (B = 6x, 1 = 1.5, 2 = -1.5, 3 = 0.5 + x) and its gating head. The target value is 1.07.
+1. The selector currently picks {B, 2}. The output is -1.64, with loss (1.07 + 1.64)^2 = 7.3. Experts and gating head learn from this loss as usual.
+2. Try every pair you get by swapping one picked expert for an unpicked one, and compute its loss:
+   - {B, 1}: output 1.07, loss 0
+   - {B, 3}: output -0.29, loss 1.8
+   - {1, 2}: output 0, loss 1.1
+   - {2, 3}: output -0.75, loss 3.3
+3. The best pair is {B, 1}. Train the selector like a classifier on this token: the scores of B and 1 at x = -0.5 should each be at least 1 higher than the scores of 2 and 3. That's a hinge loss, and its gradient goes into the selector's weights; the optimizer then steps them with everything else.
+
+Over many tokens the selector learns, for every x, which experts belong in the pair. It never needs a gradient through the top-2 itself.
+
+**The second-order formula** only replaces step 2's "compute the loss" in layers that aren't the last one. There you'd only know the change of that layer's output, not the final loss, so you estimate the loss change from the gradient. In this one-layer toy it equals computing the loss exactly, as above.
+
+**Cost:** step 2 needs the output of each swapped-in expert, i.e. extra expert computations. The toy computes all experts anyway. At scale you'd try one random swap per token instead of all of them.
+
+**Next steps:** unchanged from the previous entry (1: score swaps with equal weights, 2: UCB exploration on the selector, 3: scale-up setting).
