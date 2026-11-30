@@ -23,3 +23,23 @@ A steeper router doesn't help; the uncapped runs are just harder to optimize.
 1. Find a target where joint routing has a real error gap, e.g. one that reuses specialists across regions or has more regions than joint routing can cover with its experts. I'd check each candidate with `joint_floor.py` first. About 1–2 h.
 2. Make split routing learnable on the current target without new hyperparameters. Idea: the selector learns each expert's average estimated loss change instead of copying each token's winning swap, which should cut the noise that made it drift. About 1 h.
 3. Both, 1 first, since without a gap, learnability doesn't prove the point.
+
+## 2026-11-30: A less noisy selector signal (step 2)
+
+**Answer: it doesn't help, and the real problem is the gating head, not noise in the selector.** I fit each expert's selector score to "how much the loss would drop with this expert in the pair" instead of copying each token's best swap. From scratch it reaches median MSE 0.15 over 8 seeds, the same as the current margin version (0.15). Started near the true solution, it drifts to about 0.14 on all 4 seeds (margin version: 0.01–0.15). Fairly sure about the cause below: I've seen it in every failed run I inspected.
+
+**Why it fails.** In the failed runs the gating head gets steep, giving weights of 0 or 1, and does the switching itself: it zeroes out whichever selected expert is wrong. That is joint routing's top-1 solution. Once an expert has weight about 0, swapping it in or out changes nothing, so the selector gets no signal and can't take the switching back. The gating head learns from the main loss gradient and corrects every selector mistake, so it wins the race.
+
+**How the selector is trained, in plain words.** Each step, for each token:
+1. The selector picks the top-2 experts by its scores, the gating head weights them, and the experts and gating head learn from the loss as usual.
+2. Then "what if": take the 4 pairs you get by swapping one chosen expert for an unchosen one, and estimate each pair's loss. The estimate is exact in this toy; at scale you'd try one random swap per token.
+3. The selector is nudged so that the experts of the best pair score highest. So it learns, for each input, which experts belong in the pair. It's like a bandit that tries alternatives and remembers which paid off.
+
+**On whether the toy can show a gap:** I doubt a convincing one exists in the 1D linear toy. Linear experts absorb any fixed weight by rescaling, and with a 1D input a linear selector can only produce about one more region than joint routing gets from the same number of experts. Split routing's real advantage is combinatorial: with E experts it can use up to E(E-1)/2 different pairs as distinct functions, while joint routing with hard switching uses about E. That only pays off with richer inputs or deeper models, i.e. at scale. I agree with using the toy only to check that split routing trains, and measuring the benefit at scale.
+
+**Changes to tracked files:** none. I tried the change in `src/model/router.py` and reverted it.
+
+**Next steps** (reply with a number):
+1. Cheap check of the cause: train with the gating head reduced to its bias (no slope). It can't fit the target exactly, but the selector would then have to do the switching, and we'd see whether it learns to. No new hyperparameter. About 30 min.
+2. Remove the blind spot: score swaps with equal weights for the selector, ignoring the gating head, so experts zeroed out by the gating head still get evaluated. A small change with no new hyperparameter. About 45 min.
+3. Stop tuning the toy and compare split routing to joint routing in a small multi-layer or multi-dimensional setting where the combinations could matter. A few hours, and I'd want to agree on the setup first.
