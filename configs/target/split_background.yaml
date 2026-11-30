@@ -16,10 +16,13 @@ model:
   router:
     _target_: model.router.SplitRouter
     _partial_: true
+    selector:
+      _target_: model.router.MLPRouter
+      _partial_: true
   initial_parameters:
     layers.0.experts.weights.0: [[[6.0]], [[0.0]], [[0.0]], [[1.0]]]
     layers.0.experts.biases.0: [[0.0], [1.5], [-1.5], [0.5]]
-    layers.0.router.selector.0.weight: [[0.0], [-10.0], [0.0], [10.0]]
-    layers.0.router.selector.0.bias: [10.0, -3.333333, 0.0, -3.333333]
+    layers.0.router.selector.scorer.0.weight: [[0.0], [-10.0], [0.0], [10.0]]
+    layers.0.router.selector.scorer.0.bias: [10.0, -3.333333, 0.0, -3.333333]
     layers.0.router.scorer.0.weight: [[0.0], [-1.5], [-1.5], [-1.5]]
     layers.0.router.scorer.0.bias: [0.0, 1.5, 1.5, 1.5]

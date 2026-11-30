@@ -11,15 +11,18 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, "/home/user/moe-shaping/src")
 from joint_floor import X, Y  # noqa: E402
 from model.moe import Model  # noqa: E402
-from model.router import SplitRouter  # noqa: E402
+from functools import partial  # noqa: E402
+
+from model.router import MLPRouter, SplitRouter  # noqa: E402
 
 paths = sys.argv[2:]
 cols = 4
 rows = -(-len(paths) // cols)
 fig, axes = plt.subplots(rows, cols, figsize=(3.2 * cols, 2.6 * rows), squeeze=False)
 for ax, path in zip(axes.flat, paths):
-    model = Model([1, 1], 4, 2, SplitRouter)
-    model.load_state_dict(torch.load(path))
+    model = Model([1, 1], 4, 2, partial(SplitRouter, selector=MLPRouter))
+    # Without the selector's bonus, which only matters in training.
+    model.load_state_dict(torch.load(path), strict=False)
     with torch.no_grad():
         pred, outputs = model(X[:, None])
     sel = outputs[0].selected_experts

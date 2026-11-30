@@ -1,6 +1,12 @@
-# Separate selection and gating MLPs, linear for num_layers: 1. The selector imitates
-# the best swap of one selected expert.
+# Separate selection and gating routers: the selector, any MLPRouter (with its bonus,
+# e.g. router/ucb), imitates the best swap of one selected expert, and the linear
+# (num_layers: 1) or MLP scorer weights the selected experts.
 _target_: model.router.SplitRouter
 _partial_: true
 hidden_dim: null
 num_layers: 1
+selector:
+  _target_: model.router.MLPRouter
+  _partial_: true
+  hidden_dim: null
+  num_layers: 1

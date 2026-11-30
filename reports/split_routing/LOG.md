@@ -96,3 +96,27 @@ Over many tokens the selector learns, for every x, which experts belong in the p
 **Cost:** step 2 needs the output of each swapped-in expert, i.e. extra expert computations. The toy computes all experts anyway. At scale you'd try one random swap per token instead of all of them.
 
 **Next steps:** unchanged from the previous entry (1: score swaps with equal weights, 2: UCB exploration on the selector, 3: scale-up setting).
+
+## 2026-11-30: Exploration on the selector: discounted UCB and aux-free load balancing (step 2)
+
+**Answer: neither helps much, because neither stops the gating head from taking over the switching.** Over 8 seeds, median MSE (target 0): no bonus 0.16, discounted UCB 0.12, aux-free load balancing 0.13; no seed gets below 0.035. UCB is maybe slightly better, but that's within the seed noise. In every UCB and load-balancing run, on 30–80% of x one of the two selected experts has a gate weight below 0.02. That never happens in the target, whose smallest weight is 0.05, so the gating head is zeroing out experts there. Sure that exploration alone doesn't fix this; less sure about the small UCB gain.
+
+Plot of the UCB runs, seeds 0–7, drawn without the bonus: [ucb_runs.png](ucb_runs.png). The smooth S-shaped steps at the jumps come from the gating head blending between experts.
+
+| selector bonus | per-seed MSE (seeds 0–7) | median |
+|---|---|---|
+| none | 0.060 0.125 0.170 0.059 0.252 0.149 0.253 0.274 | 0.16 |
+| discounted UCB (`ucb_weight=1`, `per_step=true`, `discount=0.5`) | 0.128 0.255 0.150 0.099 0.108 0.155 0.035 0.091 | 0.12 |
+| aux-free LB (`gamma=2e-3`, decay over steps 0–1500) | 0.131 0.169 0.274 0.047 0.152 0.137 0.133 0.133 | 0.13 |
+
+The MSE is with the bonus still active, as in training, since discounted UCB's bonus never decays to zero. Without it, the UCB median is 0.10.
+
+**Changes to tracked files:**
+- `SplitRouter` now takes its selector as any `MLPRouter` (`router.selector` in the config), so any existing bonus router (UCB, load balancing, ...) works as the selector without new code.
+- `configs/router/split.yaml` and the target config are updated for this. The plain split router gives exactly the same results as before (seed 0: 0.0596).
+- Added `experiments/split_exploration.sh` to rerun all three through `main.py`. My numbers come from a run script outside the repo with the same configs.
+
+**Next steps** (reply with a number):
+1. Stop the gating head from covering for the selector, with no new hyperparameter: only let the gating head learn on tokens where the current selection is already the best of the swaps tried. Then it can't learn to zero out a wrong expert. About 45 min.
+2. Score the swaps with equal weights for the selector, so experts zeroed out by the gating head are still evaluated. About 45 min. 1 and 2 can be combined.
+3. Move to a multi-layer or multi-dimensional setting. A few hours, setup to agree first.

@@ -1,7 +1,7 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.nn as nn
@@ -127,12 +127,14 @@ class MLPRouter(Router):
 
 
 class SplitRouter(Router):
-    """Selection and gating by separate MLPs, linear for ``num_layers == 1``: the
-    top-k experts by the selector's scores are selected, and a softmax over the
-    scorer's scores of those weights their outputs.
+    """Selection and gating by separate routers: the top-k experts by the selection
+    scores of ``selector``, an `MLPRouter` built from ``(input_dim, num_experts,
+    top_k)``, are selected, and a softmax over the scores of the MLP ``scorer``,
+    linear for ``num_layers == 1``, of those weights their outputs.
 
-    The scorer learns from the task loss. The selector gets no gradient from it and
-    instead imitates a local search over the selection, see `update`.
+    The scorer learns from the task loss. The selector's MLP gets no gradient from it
+    and instead imitates a local search over the selection, see `update`. Any bonus
+    of the selector, e.g. UCB's, is added to its selection scores and updated as usual.
     """
 
     def __init__(
@@ -140,16 +142,17 @@ class SplitRouter(Router):
         input_dim: int,
         num_experts: int,
         top_k: int,
+        selector: Callable[[int, int, int], MLPRouter],
         hidden_dim: int | None = None,
         num_layers: int = 1,
     ):
         super().__init__(input_dim, num_experts, top_k)
         self.scorer = mlp(input_dim, num_experts, hidden_dim, num_layers)
-        self.selector = mlp(input_dim, num_experts, hidden_dim, num_layers)
+        self.selector = selector(input_dim, num_experts, top_k)
         self._metrics: dict[str, float] = {}
 
     def scores(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.scorer(x), self.selector(x)
+        return self.scorer(x), self.selector.scores(x)[1]
 
     def update(self, output: "MoEOutput", losses: torch.Tensor) -> None:
         """Set the selector's gradient for a margin loss towards the best of the
@@ -161,6 +164,7 @@ class SplitRouter(Router):
         second-order estimate in earlier layers. This evaluates every expert; at
         scale, one would evaluate a few sampled swaps.
         """
+        self.selector.update(output, losses)
         x = output.x.detach()
         y = output.output.detach()
         # The task loss is a mean over tokens: undo it for each token's gradient.
@@ -194,17 +198,21 @@ class SplitRouter(Router):
         # a cross-entropy, this doesn't pull the best experts' scores together, which
         # a linear selector can't do without misranking near the switches.
         others = torch.ones_like(output.gating_scores).scatter(1, best_experts, 0.0)
-        scores = self.selector(x)
+        scores = self.selector.scorer(x)
         gaps = 1 - (scores.gather(1, best_experts).unsqueeze(-1) - scores.unsqueeze(1))
         selector_loss = (gaps.relu() * others.unsqueeze(1)).sum((1, 2)).mean()
         selector_loss.backward()
         self._metrics = {
             "selector_loss": selector_loss.item(),
             "swapped_fraction": (best > 0).float().mean().item(),
+            **self.selector.metrics(),
         }
 
     def metrics(self) -> dict[str, float]:
         return self._metrics
+
+    def snapshot(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        return self.selector.snapshot(x)
 
 
 class MLPRouterWithBonus(MLPRouter, ABC):
