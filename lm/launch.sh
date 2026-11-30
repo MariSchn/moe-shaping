@@ -13,12 +13,12 @@ WORKDIR=${WORKDIR:-/users/smarian/projects/moe-shaping/lm}
 [ -f "$WORKDIR/config.sh" ] && source "$WORKDIR/config.sh"
 
 # ---- Cluster ----
-PARTITION=${PARTITION:-debug}
+PARTITION=${PARTITION:-normal}
 
 # ---- Training ----
 STEPS=${1:-1000}
 NODES=${2:-1}
-MBS=${MBS:-1}
+MBS=${MBS:-4}
 GBS=${GBS:-256}
 SEQ_LEN=${SEQ_LEN:-4096}
 
@@ -39,7 +39,7 @@ EVAL_ITERS=${EVAL_ITERS:-10}
 # so clamp it for short/smoke runs (e.g. STEPS=50 -> 5).
 LR_WARMUP_ITERS=${LR_WARMUP_ITERS:-$(( STEPS / 10 ))}
 [ "$LR_WARMUP_ITERS" -ge "$STEPS" ] && LR_WARMUP_ITERS=$(( STEPS / 2 ))
-TIME=${TIME:-01:30:00}
+TIME=${TIME:-07:30:00}
 
 JOB_NAME="moe-${STEPS}s-${NODES}n"
 
