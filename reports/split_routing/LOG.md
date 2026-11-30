@@ -120,3 +120,26 @@ The MSE is with the bonus still active, as in training, since discounted UCB's b
 1. Stop the gating head from covering for the selector, with no new hyperparameter: only let the gating head learn on tokens where the current selection is already the best of the swaps tried. Then it can't learn to zero out a wrong expert. About 45 min.
 2. Score the swaps with equal weights for the selector, so experts zeroed out by the gating head are still evaluated. About 45 min. 1 and 2 can be combined.
 3. Move to a multi-layer or multi-dimensional setting. A few hours, setup to agree first.
+
+## 2026-11-30: Gating head learns only where the selection is locally best (step 1)
+
+**Answer: it helps partly.** Median MSE over 8 seeds drops from 0.16 to 0.12, and seed 3 reaches 0.024, the best from-scratch fit so far with the full gating head ([gate_keep_runs.png](gate_keep_runs.png), seed 3 is the 4th panel). In seeds 3 and 5 the gating head no longer zeroes out experts: the share of x with a gate weight below 0.02 is 0 (it was 30–80% in every earlier run). In the other 6 seeds it still happens (35–97%), so the takeover is reduced, not gone. Fairly sure the change does what it should; 8 seeds is too few to call the size of the gain.
+
+| | per-seed MSE (seeds 0–7) | median |
+|---|---|---|
+| before | 0.060 0.125 0.170 0.059 0.252 0.149 0.253 0.274 | 0.16 |
+| gating head learns only where no swap is better | 0.037 0.143 0.100 0.024 0.133 0.067 0.212 0.322 | 0.12 |
+
+**My guess why the takeover still happens:** this rule only blocks it on tokens where a better pair exists among the swaps tried. A selection can be locally best even when one expert in it is useless; then the gating head can still learn to zero that expert out, and no single swap fixes it. This is speculative; I haven't checked it.
+
+**On your question about the equal-weights option:** you're right. It would only give the selector its signal back after the gating head has zeroed an expert out, which treats the symptom, not the cause.
+
+**Changes to tracked files:**
+- `SplitRouter.update` now replaces the gating head's gradient with one from only the tokens where the current selection beats every swap tried. No new hyperparameter.
+- `MoELayer` keeps the gradient of the gating scores for this.
+- Checked that `bandit` and `random` routers still run.
+
+**Next steps** (reply with a number):
+1. Add discounted UCB on the selector on top of this. Exploration could move the remaining seeds out of their local optima now that the gating head interferes less. About 30 min.
+2. Check my guess above: log over training when and where the gating head turns steep in the failed seeds. About 30 min.
+3. Move to a multi-layer or multi-dimensional setting. A few hours, setup to agree first.

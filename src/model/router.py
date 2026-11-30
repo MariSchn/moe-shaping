@@ -132,8 +132,9 @@ class SplitRouter(Router):
     top_k)``, are selected, and a softmax over the scores of the MLP ``scorer``,
     linear for ``num_layers == 1``, of those weights their outputs.
 
-    The scorer learns from the task loss. The selector's MLP gets no gradient from it
-    and instead imitates a local search over the selection, see `update`. Any bonus
+    The scorer learns from the task loss, on the tokens whose selection the local
+    search below can't improve. The selector's MLP gets no gradient from it and
+    instead imitates a local search over the selection, see `update`. Any bonus
     of the selector, e.g. UCB's, is added to its selection scores and updated as usual.
     """
 
@@ -156,7 +157,8 @@ class SplitRouter(Router):
 
     def update(self, output: "MoEOutput", losses: torch.Tensor) -> None:
         """Set the selector's gradient for a margin loss towards the best of the
-        current selection and every swap of a selected for an unselected expert.
+        current selection and every swap of a selected for an unselected expert, and
+        drop the scorer's gradient from the tokens where a swap is better.
 
         A candidate's loss change is estimated as ``g . d + ||d||^2 / output_dim``,
         with ``d`` the change of the layer's output and ``g`` the gradient of the
@@ -193,6 +195,13 @@ class SplitRouter(Router):
         loss_change = (grad.unsqueeze(1) * delta).sum(-1) + delta.pow(2).mean(-1)
         best = loss_change.argmin(dim=1)
         best_experts = candidates[rows[:, 0, 0], best]
+
+        # The scorer learns only from tokens whose selection is already the best
+        # candidate, so it can't learn to zero out a wrongly selected expert.
+        for p in self.scorer.parameters():
+            p.grad = None
+        keep = (best == 0).unsqueeze(1)
+        self.scorer(x).backward(output.gating_scores.grad * keep)
 
         # Every expert of the best candidate should outscore every other by 1. Unlike
         # a cross-entropy, this doesn't pull the best experts' scores together, which
