@@ -43,3 +43,18 @@ A steeper router doesn't help; the uncapped runs are just harder to optimize.
 1. Cheap check of the cause: train with the gating head reduced to its bias (no slope). It can't fit the target exactly, but the selector would then have to do the switching, and we'd see whether it learns to. No new hyperparameter. About 30 min.
 2. Remove the blind spot: score swaps with equal weights for the selector, ignoring the gating head, so experts zeroed out by the gating head still get evaluated. A small change with no new hyperparameter. About 45 min.
 3. Stop tuning the toy and compare split routing to joint routing in a small multi-layer or multi-dimensional setting where the combinations could matter. A few hours, and I'd want to agree on the setup first.
+
+## 2026-11-30: Does the gating head know which experts are selected?
+
+**Answer: partly, and for top-2 it's enough.** The gating head gives every expert a score, but the softmax only runs over the selected experts' scores. So for a selected pair `(i, j)` the weights are `sigmoid(h_i - h_j)`, which depends on which pair was picked: B next to specialist 1 gets a different weight than B next to specialist 2. What it can't do is let the ratio between two experts depend on a third selected one: `w_i / w_j = exp(h_i - h_j)` regardless of who else is in the set. That only matters for `top_k >= 3`, and joint routing has the same limit. Sure about this; it follows from the softmax.
+
+**Not the cause of the failure.** The target was built with exactly this gating, and with the selector fixed at the right one, the gating head and experts reach about 0 error. The failure is the gating head compensating for selector mistakes. A gating head that sees the selected set would have even more freedom to compensate, so I'd expect it to make that worse in the toy.
+
+**Where your idea could matter:** with `top_k >= 3` at scale, e.g. gating that attends over the selected experts' outputs. That's more machinery, so I'd only try it once split routing trains at all.
+
+**Changes to tracked files:** none.
+
+**Next steps** (unchanged, reply with a number):
+1. Gating head reduced to its bias, to check the cause. About 30 min.
+2. Score swaps with equal weights, ignoring the gating head, to remove the blind spot. About 45 min.
+3. Compare split vs. joint routing in a small multi-layer or multi-dimensional setting. A few hours, setup to agree first.
