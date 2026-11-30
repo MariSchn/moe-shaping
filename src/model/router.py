@@ -1,4 +1,3 @@
-import itertools
 import math
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable
@@ -132,10 +131,10 @@ class SplitRouter(Router):
     top_k)``, are selected, and a softmax over the scores of the MLP ``scorer``,
     linear for ``num_layers == 1``, of those weights their outputs.
 
-    The scorer learns from the task loss, on the tokens whose selection the local
-    search below can't improve. The selector's MLP gets no gradient from it and
-    instead imitates a local search over the selection, see `update`. Any bonus
-    of the selector, e.g. UCB's, is added to its selection scores and updated as usual.
+    The scorer learns from the task loss. The selector's MLP gets no gradient from it
+    and instead learns from trying a swap of the selection per token, see `update`.
+    Any bonus of the selector, e.g. UCB's, is added to its selection scores and
+    updated as usual.
     """
 
     def __init__(
@@ -156,19 +155,18 @@ class SplitRouter(Router):
         return self.scorer(x), self.selector.scores(x)[1]
 
     def update(self, output: "MoEOutput", losses: torch.Tensor) -> None:
-        """Set the selector's gradient for a margin loss towards the best of the
-        current selection and every swap of a selected for an unselected expert, and
-        drop the scorer's gradient from the tokens where a swap is better.
+        """Set the selector's gradient from one random swap per token, of a random
+        selected expert for a random unselected one: of the two, the one whose
+        selection has the lower loss should outscore the other by 1 (a hinge loss).
 
-        A candidate's loss change is estimated as ``g . d + ||d||^2 / output_dim``,
-        with ``d`` the change of the layer's output and ``g`` the gradient of the
-        token's loss at it: exact for an MSE loss on the last layer's output, a
-        second-order estimate in earlier layers. This evaluates every expert; at
-        scale, one would evaluate a few sampled swaps.
+        The swap's loss change is estimated as ``g . d + ||d||^2 / output_dim``, with
+        ``d`` the change of the layer's output and ``g`` the gradient of the token's
+        loss at it: exact for an MSE loss on the last layer's output, a second-order
+        estimate in earlier layers. It needs the output of the swapped-in expert,
+        which `ExpertBank` computes anyway.
         """
         self.selector.update(output, losses)
         x = output.x.detach()
-        y = output.output.detach()
         # The task loss is a mean over tokens: undo it for each token's gradient.
         grad = output.output.grad * len(x)
 
@@ -179,41 +177,29 @@ class SplitRouter(Router):
             .nonzero()[:, 1]
             .view(len(x), -1)
         )
-        candidates = [selected]
-        for i, j in itertools.product(range(self.top_k), range(unselected.shape[1])):
-            swapped = selected.clone()
-            swapped[:, i] = unselected[:, j]
-            candidates.append(swapped)
-        candidates = torch.stack(candidates, dim=1)  # (B, C, top_k)
+        slot = torch.randint(self.top_k, (len(x), 1), device=x.device)
+        pick = torch.randint(unselected.shape[1], (len(x), 1), device=x.device)
+        removed, added = selected.gather(1, slot), unselected.gather(1, pick)
+        swapped = selected.scatter(1, slot, added)
 
-        rows = torch.arange(len(x), device=x.device)[:, None, None]
-        weights = self.gate_weights(output.gating_scores.detach()[rows, candidates])
-        candidate_outputs = (
-            weights.unsqueeze(-1) * output.expert_outputs.detach()[rows, candidates]
-        ).sum(dim=2)
-        delta = candidate_outputs - y.unsqueeze(1)
-        loss_change = (grad.unsqueeze(1) * delta).sum(-1) + delta.pow(2).mean(-1)
-        best = loss_change.argmin(dim=1)
-        best_experts = candidates[rows[:, 0, 0], best]
+        rows = torch.arange(len(x), device=x.device)[:, None]
+        weights = self.gate_weights(output.gating_scores.detach()[rows, swapped])
+        swapped_output = (
+            weights.unsqueeze(-1) * output.expert_outputs.detach()[rows, swapped]
+        ).sum(dim=1)
+        delta = swapped_output - output.output.detach()
+        loss_change = (grad * delta).sum(-1) + delta.pow(2).mean(-1)
+        swap_wins = (loss_change < 0).unsqueeze(1)
+        winner = torch.where(swap_wins, added, removed)
+        loser = torch.where(swap_wins, removed, added)
 
-        # The scorer learns only from tokens whose selection is already the best
-        # candidate, so it can't learn to zero out a wrongly selected expert.
-        for p in self.scorer.parameters():
-            p.grad = None
-        keep = (best == 0).unsqueeze(1)
-        self.scorer(x).backward(output.gating_scores.grad * keep)
-
-        # Every expert of the best candidate should outscore every other by 1. Unlike
-        # a cross-entropy, this doesn't pull the best experts' scores together, which
-        # a linear selector can't do without misranking near the switches.
-        others = torch.ones_like(output.gating_scores).scatter(1, best_experts, 0.0)
         scores = self.selector.scorer(x)
-        gaps = 1 - (scores.gather(1, best_experts).unsqueeze(-1) - scores.unsqueeze(1))
-        selector_loss = (gaps.relu() * others.unsqueeze(1)).sum((1, 2)).mean()
+        gaps = 1 - (scores.gather(1, winner) - scores.gather(1, loser))
+        selector_loss = gaps.relu().mean()
         selector_loss.backward()
         self._metrics = {
             "selector_loss": selector_loss.item(),
-            "swapped_fraction": (best > 0).float().mean().item(),
+            "swap_win_fraction": swap_wins.float().mean().item(),
             **self.selector.metrics(),
         }
 

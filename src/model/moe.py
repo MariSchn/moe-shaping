@@ -81,11 +81,8 @@ class MoELayer(nn.Module):
         )
         output = (selected_outputs * gate_weights.unsqueeze(-1)).sum(dim=1)
         if output.requires_grad:
-            # For routers that learn from the loss gradients at the layer's output and
-            # gating scores, below.
+            # For routers that learn from the loss gradient at the layer's output.
             output.retain_grad()
-        if gating_scores.requires_grad:
-            gating_scores.retain_grad()
         return MoEOutput(x, output, gating_scores, expert_outputs, selected_experts)
 
 

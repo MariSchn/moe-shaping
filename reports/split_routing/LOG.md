@@ -167,3 +167,73 @@ Sure the gating head isn't starved in this toy; fairly sure about UCB, within 8 
 1. Check the selector guess: in a failed seed, compare the per-token best pairs with what a linear selector can represent, e.g. by fitting a fresh linear selector to them offline. About 30 min.
 2. Give the selector more capacity (`router.selector.hidden_dim=16 router.selector.num_layers=2`) to see if the failed seeds then follow the best swaps. Existing settings, no new code. About 20 min.
 3. Move to a multi-layer or multi-dimensional setting. A few hours, setup to agree first.
+
+## 2026-11-30: Long autonomous round: what makes split routing train, and where it helps
+
+**Answer:**
+- **It trains now, but only ties joint routing on the counterexample.** With a 2-layer selector and a simpler rule (one random swap per token, pairwise loss), split routing reaches the same error as joint routing with an equally sized router: median MSE 0.011 vs. 0.011 at 20k steps, 64 seeds.
+- **Its one clear benefit is avoiding collapse in the 1D toy.** On `fixed_balanced`, where joint routing collapses, split routing with linear routers fits 88% of 64 seeds vs. 0% for joint, about as well as your tuned UCB and load balancing, without a knob. Most of it comes from the decoupling: joint routing with the same swap loss fits only 31%.
+- **It fails at the first scale-like step.** With 8-dim inputs it uses fewer experts and has 1.6–1.8x joint routing's error (4 experts: relative MSE 0.16 vs. 0.09; 16 experts: 0.43 vs. 0.25), still at 20k steps. Nothing of the 7 things I tried fixes it.
+
+How sure: the 1D results are 64 seeds each, solid. The 8-dim results are 4–8 seeds, but the gaps are large and consistent.
+
+Plot: [split_vs_joint_targets.png](split_vs_joint_targets.png), the share of 64 seeds that fit each target. "MLP" means a 2-layer router with 16 hidden units; for split routing that's the selector, with a linear gating head.
+
+**Correction to earlier entries.** With 64 seeds, letting the gating head learn only where the selection is locally best doesn't help (median 0.17 vs. 0.15 without it); the 8-seed gain was noise. I removed it. All numbers below come from a vectorized copy of the repo's training, `proto.py`, which reproduces the repo's numbers (joint 0.118 vs. 0.114, old split 0.146 vs. 0.16).
+
+**Change in the repo** (`SplitRouter.update`): each token tries one random swap of a selected for an unselected expert. Of the two swapped experts, the one whose pair has the lower loss should score at least 1 higher. It's simpler than before (no candidate list, no gating rule) and has no new hyperparameters. At scale it costs one extra expert forward per token.
+
+**Counterexample target (`split_background`), 64 seeds, 5000 steps:**
+
+| variant | median MSE | seeds < 0.03 |
+|---|---|---|
+| joint, linear router | 0.118 | 0% |
+| split, linear selector (any loss or gating rule) | 0.11–0.17 | 0–8% |
+| split, 2-layer selector, all 4 swaps, old loss | 0.022 | 72% |
+| split, 2-layer selector, 1 random swap, old loss | 0.155 | 5% |
+| split, 2-layer selector, 1 random swap, pairwise loss | 0.022 | 69% |
+| joint, 2-layer router | 0.023 | 64% |
+
+At 20k steps: split 0.0109 (45% of seeds < 0.01), joint 0.0106 (45%). The linear selector was the bottleneck: the pairs a linear selector would need to pick along the way aren't ones it can represent. The old loss failed with sampling because a swap that lost still pushed the current pair above all other experts, which locked in mediocre pairs.
+
+**Other targets, share of 64 seeds that fit (MSE < 1% of the target's variance):**
+
+| target | joint | joint + swap loss | split | joint, 2-layer | split, 2-layer |
+|---|---|---|---|---|---|
+| fixed_balanced | 0% | 31% | 88% | 88% | 100% |
+| fixed_imbalanced_pair | 100% | 100% | 98% | 92% | 100% |
+| random_model | 45% | 44% | 56% | 67% | 67% |
+| piecewise_linear | 0% | 0% | 3% | 14% | 16% |
+| split_background | 0% | 0% | 0% | 53% | 50% |
+
+In the repo, `fixed_balanced` with 8 seeds: joint 0/8 fit (all MSE 1.35), discounted UCB 8/8, aux-free load balancing (best schedule) 8/8, split 7/8. Split also doesn't break `fixed_imbalanced_pair`, which load balancing did. Side note: aux-free load balancing already is a minimal split router, since its bias changes only the selection, not the weights. Split routing generalizes that bias to a learned, input-dependent selector.
+
+**The 8-dim failure** (repo, `random_model` with `model.dims=[8,1]`, 8 seeds, relative MSE = MSE / target variance):
+
+| | median relative MSE | experts used |
+|---|---|---|
+| 4 experts: joint | 0.089 | 4 of 4 |
+| 4 experts: split | 0.16 | 2–4 |
+| 4 experts: joint + swap loss | 0.20 | 2–4 |
+| 16 experts: joint | 0.25 | 9–12 of 16 |
+| 16 experts: split | 0.43 | 2–7 |
+| 16 experts: split + discounted UCB / aux-free LB on the selector | 0.52 / 0.42 | 2 / 3–13 |
+| 16 experts: split, all 28 swaps / only learn from swaps that win / 2-layer selector | 0.47 / 0.63 / 0.43 | 2–5 / 15–16 / 3–7 |
+| 16 experts: selector as an offset on the gating scores, starting as joint | 0.38 | 2–7 |
+| 16 experts: also train the expert tried in the swap | 0.39 | 2–7 |
+| 16 experts: joint + swap loss | 0.41 | 3–8 |
+
+With 1-dim inputs and 16 experts split and joint are close (median 0.032 vs. 0.027), so the input dimension, not the number of experts, brings it out. Joint routing with the swap loss also collapses, so the swap signal itself causes it, not the decoupling.
+
+**My explanation** (fits all of this, untested directly): a duel pits a well-trained expert against one that has rarely been selected. The rarely selected one loses, gets pushed down, and stays untrained. That's the rising-bandit bias from your R-ed-UCB work: an expert's value only shows once it has been trained. Joint routing never pushes unselected experts down, so in 8 dimensions every expert keeps its region. In the 1D toy every expert still gets tried and trained enough, and there the swaps help instead, as on `fixed_balanced`. Bonuses don't fix it, because they change which experts get tried, not how a duel against an untrained expert is judged.
+
+**Tried and dropped:** training experts and gating on the best swap instead of the selection (hard EM; median 0.74 with a linear selector), restricting the experts like the gating head (0.48), cross-entropy instead of the margin loss (0.20), and "train what you try" (worse everywhere).
+
+**Changes to tracked files:**
+- `src/model/router.py`, `src/model/moe.py`, `configs/router/split.yaml`: the simpler `SplitRouter` above. Checked through `main.py` with a 2-layer selector and with 2 stacked MoE layers.
+- Report folder: `proto.py` (64-seed copy of the training), `repo_runs.py` (my run script for the repo numbers), `plot_summary.py`, `proto_results.jsonl` (all prototype runs), and the plot.
+
+**Next steps** (reply with a number):
+1. Attack the 8-dim collapse, the blocker for scaling: judge duels fairly to rarely selected experts, e.g. only let a duel push an expert down if it has been selected about as often as its opponent. No new hyperparameter. About 1–2 h.
+2. Test split routing where it should win in higher dimensions: an 8-dim split-model target instead of the random joint-model targets above. If split routing can't fit even its own kind of target, that's decisive. About 1 h.
+3. Pause the experiments and write this up as a short note (theorem, the 1D collapse fix, the 8-dim failure). About 30 min.
