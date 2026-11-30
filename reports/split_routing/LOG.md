@@ -58,3 +58,18 @@ A steeper router doesn't help; the uncapped runs are just harder to optimize.
 1. Gating head reduced to its bias, to check the cause. About 30 min.
 2. Score swaps with equal weights, ignoring the gating head, to remove the blind spot. About 45 min.
 3. Compare split vs. joint routing in a small multi-layer or multi-dimensional setting. A few hours, setup to agree first.
+
+## 2026-11-30: Gating head reduced to its bias (step 1)
+
+**Answer: the cause is confirmed. When the gating head can't switch, the selector learns the switching itself.** In every one of the 8 seeds the selection changes along x and the fit follows the target's jumps. 2 of 8 seeds (MSE 0.035, 0.060) match or beat the best this restricted model gets when started at the target's structure (0.063). The other 6 (0.14–0.26) put a switch in the wrong place or merge two pieces, i.e. ordinary local optima like those joint MoEs get. Fairly sure about the cause; 8 seeds is too few to pin down the success rate.
+
+Plot: [gate_bias_runs.png](gate_bias_runs.png). The first panel is the reference started at the target; the others are seeds 0–6. The strips at the bottom show the two selected experts at each x. Setup: `router=split`, `target=split_background`, default config (5000 steps, Adam 1e-2), with `layers.0.router.scorer.0.weight` set to 0 and frozen.
+
+Compared with the full gating head, the MSE is similar (median 0.15 there, 0.15 here). The difference is who does the switching: there the gating weights go to 0/1 and the selector is idle, here the selector does it. A bias-only gating head can't fit this target exactly, so this was a diagnostic, not a fix.
+
+**Changes to tracked files:** added `plot_runs.py` and the plot. No code changes; the gating slope was frozen in my run script.
+
+**Next steps** (reply with a number):
+1. Keep the full gating head but score swaps with equal weights for the selector, so experts the gating head zeroed out still get evaluated. This targets exactly the blind spot found here, with no new hyperparameter. About 45 min.
+2. Attack the remaining local optima with exploration on the selector, using the repo's existing UCB bonus (its existing `ucb_weight` setting, no new knob). About 1 h.
+3. Stop here on the toy and set up a multi-layer or multi-dimensional comparison of split vs. joint routing. A few hours; setup to agree first.
