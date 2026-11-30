@@ -143,3 +143,27 @@ The MSE is with the bonus still active, as in training, since discounted UCB's b
 1. Add discounted UCB on the selector on top of this. Exploration could move the remaining seeds out of their local optima now that the gating head interferes less. About 30 min.
 2. Check my guess above: log over training when and where the gating head turns steep in the failed seeds. About 30 min.
 3. Move to a multi-layer or multi-dimensional setting. A few hours, setup to agree first.
+
+## 2026-11-30: Discounted UCB on top, and how many tokens the gating head learns from (step 1)
+
+**Answer: UCB makes it worse here, and the gating head isn't starved.**
+- **UCB:** with discounted UCB on the selector (`discount=0.5`, per step), median MSE over 8 seeds rises from 0.12 to 0.14 with the bonus turned off for evaluation (0.20 with it on). No seed gets below 0.06.
+- **Your concern:** the gating head learns from 30–60% of tokens at the very start and 45–100% later ([gating_token_share.png](gating_token_share.png)), so it's never close to starved. UCB lowers that share by about 10 points, because its exploration picks pairs that a swap would beat.
+
+Sure the gating head isn't starved in this toy; fairly sure about UCB, within 8 seeds.
+
+| | per-seed MSE (seeds 0–7) | median |
+|---|---|---|
+| gating head learns only where no swap is better | 0.037 0.143 0.100 0.024 0.133 0.067 0.212 0.322 | 0.12 |
+| + discounted UCB, evaluated without the bonus | 0.148 0.062 0.101 0.071 0.140 0.205 0.244 0.280 | 0.14 |
+
+**What the curves show.** The two good seeds (3 and 5, thick lines) climb to 90–100%: the selection becomes the best available almost everywhere. The failed seeds plateau at 45–75%. So on 25–55% of tokens a single swap would lower the loss, yet the selector never adopts it. In those seeds the bottleneck is now the selector, not the gating head. My guess, unchecked: the per-token best swaps there contradict each other in a way a linear selector can't represent, so it settles on a compromise.
+
+**Your concern at scale.** It could matter more there: with many experts, a token's selection may rarely be the best of the swaps tried. If so, a softer version would learn on every token but count tokens less the more a swap would help. I'd only add that if we see starvation.
+
+**Changes to tracked files:** added the plot. No code changes. My run script now records `swapped_fraction`, which `SplitRouter` already logs to wandb.
+
+**Next steps** (reply with a number):
+1. Check the selector guess: in a failed seed, compare the per-token best pairs with what a linear selector can represent, e.g. by fitting a fresh linear selector to them offline. About 30 min.
+2. Give the selector more capacity (`router.selector.hidden_dim=16 router.selector.num_layers=2`) to see if the failed seeds then follow the best swaps. Existing settings, no new code. About 20 min.
+3. Move to a multi-layer or multi-dimensional setting. A few hours, setup to agree first.
