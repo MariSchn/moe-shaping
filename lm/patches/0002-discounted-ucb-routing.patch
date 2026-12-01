@@ -1,0 +1,193 @@
+# Add discounted_ucb as a standalone Megatron load-balancing type.
+# Look for expert_bias in the router and top-k scoring helper, and
+# _update_router_expert_bias at global-batch gradient finalization.
+diff --git a/megatron/core/distributed/finalize_model_grads.py b/megatron/core/distributed/finalize_model_grads.py
+index af268d19a..0857f2f96 100644
+--- a/megatron/core/distributed/finalize_model_grads.py
++++ b/megatron/core/distributed/finalize_model_grads.py
+@@ -374,6 +374,32 @@ def reset_model_temporary_tensors(config: TransformerConfig, model: List[torch.n
+                 module.qb_beta_count.zero_()
+ 
+ 
++@torch.no_grad()
++def _update_router_ucb_bias(
++    routers: List[torch.nn.Module],
++    counts: torch.Tensor,
++    config: TransformerConfig,
++    tp_dp_cp_group: torch.distributed.ProcessGroup,
++):
++    torch.distributed.all_reduce(counts, group=tp_dp_cp_group)
++    pulls = torch.stack([router.ucb_pulls for router in routers])
++
++    assignments = counts.sum(dim=-1, keepdim=True)
++    topk = config.moe_router_topk
++    batch_pulls = counts.float() * topk / assignments.clamp_min(1)
++    discount = config.moe_router_ucb_discount
++    pulls = torch.where(assignments > 0, discount * pulls + batch_pulls, pulls)
++    # Each layer's nonempty batch adds topk total pulls across its experts.
++    rounds = pulls.sum(dim=-1, keepdim=True) / topk
++
++    bonus = config.moe_router_ucb_weight * torch.sqrt(
++        2 * torch.log1p(rounds) / (pulls + 1 / counts.shape[-1])
++    )
++    for router, new_pulls, new_bias in zip(routers, pulls, bonus):
++        router.ucb_pulls.copy_(new_pulls)
++        router.expert_bias.copy_(new_bias)
++
++
+ def _update_router_expert_bias(
+     model: List[torch.nn.Module],
+     config: TransformerConfig,
+@@ -383,8 +409,7 @@ def _update_router_expert_bias(
+     Update the expert bias of the router for a global batch.
+     This requires all-reduce of local_tokens_per_expert across TPxCPxDP ranks
+     """
+-    tokens_per_expert_list = []
+-    expert_bias_list = []
++    routers = []
+     for model_chunk in model:
+         for module in get_attr_wrapped_model(model_chunk, 'modules')():
+             # Only update expert_bias if this module is in the training mode. There are special
+@@ -397,13 +422,16 @@ def _update_router_expert_bias(
+                 and module.expert_bias is not None
+                 and not getattr(module, 'frozen_expert_bias', False)
+             ):
+-                tokens_per_expert_list.append(module.local_tokens_per_expert)
+-                expert_bias_list.append(module.expert_bias)
++                routers.append(module)
+     # For hybrid models with both MoE and Dense layers, this list can be empty.
+-    if len(expert_bias_list) == 0:
++    if not routers:
++        return
++
++    stacked_tokens_per_expert = torch.stack([router.local_tokens_per_expert for router in routers])
++    if config.moe_router_load_balancing_type == "discounted_ucb":
++        _update_router_ucb_bias(routers, stacked_tokens_per_expert, config, tp_dp_cp_group)
+         return
+-    stacked_tokens_per_expert = torch.stack(tokens_per_expert_list, dim=0)
+-    stacked_expert_bias = torch.stack(expert_bias_list, dim=0)
++    stacked_expert_bias = torch.stack([router.expert_bias for router in routers])
+     stacked_updated_expert_bias = get_updated_expert_bias(
+         stacked_tokens_per_expert,
+         stacked_expert_bias,
+@@ -411,8 +439,8 @@ def _update_router_expert_bias(
+         tp_dp_cp_group=tp_dp_cp_group,
+     )
+ 
+-    for expert_bias, updated_expert_bias in zip(expert_bias_list, stacked_updated_expert_bias):
+-        expert_bias.copy_(updated_expert_bias)
++    for router, updated_expert_bias in zip(routers, stacked_updated_expert_bias):
++        router.expert_bias.copy_(updated_expert_bias)
+ 
+ 
+ def _update_router_qb_beta(
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index aa60d2d3d..195c3799e 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -939,6 +939,11 @@ def topk_routing_with_score_function(
+             if precomputed_indices is not None:
+                 top_indices = precomputed_indices
+                 scores = torch.gather(logits, dim=1, index=top_indices)
++            elif expert_bias is not None:
++                _, top_indices = compute_topk(
++                    logits + expert_bias.float(), topk, num_groups, group_topk
++                )
++                scores = torch.gather(logits, dim=1, index=top_indices)
+             else:
+                 scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
+             probs = torch.softmax(scores, dim=-1, dtype=torch.float32)
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 14365b2ce..e8e9505fb 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -12,6 +12,7 @@ from megatron.core.inference.utils import InferenceMode
+ from megatron.core.jit import jit_fuser
+ from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+ from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
++from megatron.core.transformer import module as transformer_module
+ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+     is_batch_invariant_mode_enabled,
+ )
+@@ -247,6 +248,12 @@ class TopKRouter(Router):
+             self.local_tokens_per_expert = None
+             self.expert_bias = None
+ 
++        if self.routing_type == "discounted_ucb":
++            self.register_buffer(
++                'ucb_pulls',
++                transformer_module.mark_keep_in_fp32(torch.zeros_like(self.expert_bias)),
++            )
++
+         # Initialize global tokens per expert for global aux loss
+         if self.get_aux_loss_coeff("global_aux_loss") > 0:
+             self.register_buffer(
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+index 3e6d33170..831eb4b2a 100644
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -859,6 +859,7 @@ class TransformerConfig(ModelParallelConfig):
+     - "quantile_balancing": Dual coordinate-descent quantile balancing (QB). Load balance is
+     handled entirely by an internal per-expert bias update; auxiliary losses must be disabled
+     (`moe_aux_loss_coeff` = 0) when QB is selected.
++    - "discounted_ucb": Top-k routing with a bonus from discounted expert assignment counts.
+     - "none": No load balancing.
+     A list of strings can be provided to combine multiple aux-loss load balancing types.
+     The default is "aux_loss".
+@@ -934,6 +935,12 @@ class TransformerConfig(ModelParallelConfig):
+     and decreased for the experts with more assigned tokens.
+     The default value 1e-3 is same as that used in DeepSeekV3."""
+ 
++    moe_router_ucb_weight: float = 0.1
++    """Weight of the selection bonus when load balancing type is 'discounted_ucb'."""
++
++    moe_router_ucb_discount: float = 0.99
++    """Discount applied to UCB assignment counts once per global batch."""
++
+     moe_router_quantile_balancing_ema: float = 0.0
+     """EMA coefficient for the quantile-balancing per-expert bias (`qb_beta`), used only when
+     `moe_router_load_balancing_type` is "quantile_balancing". At each global batch the bias is
+@@ -2410,6 +2417,8 @@ class TransformerConfig(ModelParallelConfig):
+                 raise ValueError("MOK currently requires SwiGLU")
+ 
+         if isinstance(self.moe_router_load_balancing_type, list):
++            if "discounted_ucb" in self.moe_router_load_balancing_type:
++                raise ValueError("discounted_ucb must be selected as a standalone routing mode.")
+             assert isinstance(self.moe_aux_loss_coeff, list) and len(
+                 self.moe_aux_loss_coeff
+             ) == len(self.moe_router_load_balancing_type), (
+@@ -3294,7 +3303,17 @@ class TransformerConfig(ModelParallelConfig):
+                 self.expert_tensor_parallel_size == 1
+             ), "Bias in Moe is only supported when ETP==1"
+ 
+-        if self.moe_router_enable_expert_bias and self.moe_router_score_function not in (
++        if self.moe_router_load_balancing_type == "discounted_ucb":
++            if not math.isfinite(self.moe_router_ucb_weight) or self.moe_router_ucb_weight < 0:
++                raise ValueError("moe_router_ucb_weight must be finite and nonnegative.")
++            if not 0 < self.moe_router_ucb_discount <= 1:
++                raise ValueError("moe_router_ucb_discount must be in (0, 1].")
++            if self.moe_router_score_function == "softmax" and (
++                self.moe_router_pre_softmax or self.moe_router_fusion
++            ):
++                raise ValueError("Softmax routing with UCB requires unfused post-top-k softmax.")
++            self.moe_router_enable_expert_bias = True
++        elif self.moe_router_enable_expert_bias and self.moe_router_score_function not in (
+             "sigmoid",
+             "sqrtsoftplus",
+         ):
+diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
+index 5a4d361e0..c3e990640 100644
+--- a/megatron/training/arguments.py
++++ b/megatron/training/arguments.py
+@@ -3468,9 +3468,9 @@ def _add_moe_args(parser):
+                        'Upcycling is implemented on the top of distributed checkpointing, so it supports parallel modes different from the dense model.')
+     # Router arguments
+     group.add_argument('--moe-router-load-balancing-type', nargs='+', type=str,
+-                       choices=['aux_loss', 'seq_aux_loss', 'global_aux_loss', 'sinkhorn', 'quantile_balancing', 'none'],
++                       choices=['aux_loss', 'seq_aux_loss', 'global_aux_loss', 'sinkhorn', 'quantile_balancing', 'discounted_ucb', 'none'],
+                        default='aux_loss',
+-                       help='Determines the load balancing strategy for the router. "aux_loss" corresponds to the load balancing loss used in GShard and SwitchTransformer; "seq_aux_loss" corresponds to the load balancing loss used in DeepSeekV2, which computes the loss for each individual sample; "sinkhorn" corresponds to the balancing algorithm used in S-BASE; "quantile_balancing" (QB) uses dual coordinate descent on a per-expert bias to handle load balance internally; "none" implies no load balancing. The default is "aux_loss".')
++                       help='Determines the load balancing strategy for the router. "aux_loss" corresponds to the load balancing loss used in GShard and SwitchTransformer; "seq_aux_loss" corresponds to the load balancing loss used in DeepSeekV2, which computes the loss for each individual sample; "sinkhorn" corresponds to the balancing algorithm used in S-BASE; "quantile_balancing" (QB) uses dual coordinate descent on a per-expert bias to handle load balance internally; "discounted_ucb" adds a selection bonus from discounted expert assignment counts; "none" implies no load balancing. The default is "aux_loss".')
+     group.add_argument('--moe-aux-loss-coeff', type=float, nargs='+', default=0.0,
+                        help='Scaling coefficient for the aux loss: a starting value of 1e-2 is recommended.')
+     # Token dispatcher arguments

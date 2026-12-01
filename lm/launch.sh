@@ -22,9 +22,14 @@ MBS=${MBS:-4}
 GBS=${GBS:-256}
 SEQ_LEN=${SEQ_LEN:-4096}
 SEED=${SEED:-42}
-# Aux-loss-free load balancing (expert bias); 0 disables it. Needs ROUTER_SCORE=sigmoid.
+
+# One of: [none, discounted_ucb, aux_loss, seq_aux_loss, global_aux_loss, sinkhorn, and quantile_balancing]
+ROUTER_LOAD_BALANCING_TYPE=${ROUTER_LOAD_BALANCING_TYPE:-none}
+
 BIAS_UPDATE_RATE=${BIAS_UPDATE_RATE:-0}
 ROUTER_SCORE=${ROUTER_SCORE:-softmax}
+UCB_WEIGHT=${UCB_WEIGHT:-0.1}
+UCB_DISCOUNT=${UCB_DISCOUNT:-0.99}
 
 # ---- Model ----
 NUM_LAYERS=${NUM_LAYERS:-32}
@@ -134,8 +139,14 @@ cat >> "$SCRIPT" << 'SETUP'
 
 mkdir -p logs $LOG_DIR $TENSORBOARD_DIR $DATASET_CACHE_DIR
 
-cd $MEGATRON_LM_DIR
-flock $MEGATRON_LM_DIR/.git-lock bash -c "cd $MEGATRON_LM_DIR && git checkout -- . && git clean -fdq -e .git-lock && git apply $WORKDIR/patches/*.patch" || exit 1
+cd "$MEGATRON_LM_DIR" || exit 1
+flock .git-lock bash -ec '
+    git checkout -- .
+    git clean -fdq -e .git-lock
+    for patch in "$1"/patches/*.patch; do
+        git apply "$patch"
+    done
+' bash "$WORKDIR" || exit 1
 export PYTHONPATH=$MEGATRON_LM_DIR:$PYTHONPATH
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export TORCH_NCCL_AVOID_RECORD_STREAMS=1
@@ -178,8 +189,10 @@ MOE_ARGS=(
     --moe-ffn-hidden-size ${FFN}
     --moe-router-topk ${TOPK}
     --moe-router-score-function ${ROUTER_SCORE}
-    --moe-router-load-balancing-type none
+    --moe-router-load-balancing-type ${ROUTER_LOAD_BALANCING_TYPE}
     --moe-aux-loss-coeff 0.0
+    --moe-router-ucb-weight ${UCB_WEIGHT}
+    --moe-router-ucb-discount ${UCB_DISCOUNT}
     $( [ "$BIAS_UPDATE_RATE" != 0 ] && echo "--moe-router-enable-expert-bias --moe-router-bias-update-rate ${BIAS_UPDATE_RATE}" )
     --moe-input-jitter-eps 0.01
 )

@@ -6,9 +6,8 @@ trained on the [CSCS Alps](https://docs.cscs.ch/) cluster (GH200 nodes) on top o
 [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
 
 It is adapted from the [`swiss-ai/lsaie-ss26-gipfelsturm`](https://github.com/swiss-ai/lsaie-ss26-gipfelsturm)
-training harness: a thin SLURM launcher around Megatron-LM. Megatron already has
-native MoE (router, top-k, experts, aux-loss / loss-free balancing), so the only
-custom addition is a small **MoE model preset**.
+training harness: a thin SLURM launcher around Megatron-LM. The launcher uses
+Megatron's native MoE with a small model preset.
 
 ## Setup
 
@@ -79,10 +78,10 @@ To re-download / re-convert, see `data/download_climbmix.sh` and
 ## Megatron-LM patches
 
 Megatron-LM is a git submodule pinned to a release. Local modifications live as
-patch files in `patches/`, applied automatically by `launch.sh` before each run
-(`git checkout -- . && git clean -fd && git apply ../patches/*.patch`). Keep each patch isolated to
-one concern, with a comment header documenting intent and how to relocate the code
-if line numbers shift on a future Megatron version.
+patch files in `patches/`. Before each run, `launch.sh` resets the Megatron
+checkout and applies the patches one at a time in filename order. Keep each
+patch isolated to one concern, with a comment header documenting intent and how
+to relocate the code if line numbers shift on a future Megatron version.
 
 Verify a patch applies cleanly:
 
@@ -95,6 +94,7 @@ cd Megatron-LM && git apply --check ../patches/0001-logging.patch
 | Patch | Description |
 |-------|-------------|
 | `0001-logging.patch` | Logs tokens/sec/GPU and the toy's metrics: `loss`, per-layer expert load, parameter count |
+| `0002-discounted-ucb-routing.patch` | Adds a Discounted UCB bonus for top-k expert selection |
 
 ## Dependencies
 
