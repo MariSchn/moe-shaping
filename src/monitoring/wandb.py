@@ -38,7 +38,7 @@ def init_wandb(cfg: DictConfig) -> None:
         entity=cfg.wandb.entity,
         name=cfg.wandb.run_name or ",".join(overrides) or None,
         group=group,
-        tags=cfg.wandb.run_tags,
+        tags=["Toy", *cfg.wandb.run_tags],
         config={**choices, **flatten(OmegaConf.to_container(cfg, resolve=True))},
     )
     wandb.define_metric("loss", summary="min,last")

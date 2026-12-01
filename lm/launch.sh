@@ -21,6 +21,7 @@ NODES=${2:-1}
 MBS=${MBS:-4}
 GBS=${GBS:-256}
 SEQ_LEN=${SEQ_LEN:-4096}
+SEED=${SEED:-42}
 
 # ---- Model ----
 NUM_LAYERS=${NUM_LAYERS:-32}
@@ -30,6 +31,7 @@ HEADS=${HEADS:-16}
 HEAD_DIM=${HEAD_DIM:-128}
 KV_HEADS=${KV_HEADS:-4}
 NUM_EXPERTS=${NUM_EXPERTS:-16}
+TOPK=${TOPK:-2}
 
 # ---- Schedule / eval ----
 LR=${LR:-3e-4}
@@ -41,7 +43,10 @@ LR_WARMUP_ITERS=${LR_WARMUP_ITERS:-$(( STEPS / 10 ))}
 [ "$LR_WARMUP_ITERS" -ge "$STEPS" ] && LR_WARMUP_ITERS=$(( STEPS / 2 ))
 TIME=${TIME:-07:30:00}
 
-JOB_NAME="moe-${STEPS}s-${NODES}n"
+# ---- W&B ----
+NAME=${NAME:-moe-${STEPS}s-${NODES}n}
+TAGS=${TAGS:-}
+JOB_NAME="${NAME}-seed${SEED}"
 
 ################ W&B block ################
 WANDB_BLOCK='
@@ -51,7 +56,11 @@ if [ -n "$WANDB_API_KEY" ]; then
     TRAINING_CMD="$TRAINING_CMD \
         --wandb-save-dir $LOG_DIR \
         --wandb-project $PROJECT_NAME \
-        --wandb-exp-name $EXP_NAME-$SLURM_JOB_ID"
+        --wandb-exp-name $EXP_NAME"
+    export WANDB_RUN_GROUP=$RUN_GROUP
+    export WANDB_TAGS=$RUN_TAGS
+    export WANDB_NOTES="SLURM job $SLURM_JOB_ID"
+    export WANDB_RUN_ID=$(tr -dc a-z0-9 < /dev/urandom | head -c 8)
 else
     export WANDB_MODE=disabled
     echo "[$(date)] WANDB disabled."
@@ -105,11 +114,14 @@ MBS=${MBS}
 GBS=${GBS}
 SEQ_LEN=${SEQ_LEN}
 TRAINING_STEPS=${STEPS}
+SEED=${SEED}
 
 # Logging
 PROJECT_NAME=${WANDB_PROJECT}
-EXP_NAME=moe-\${SLURM_NNODES}n
-LOG_DIR=/iopsstor/scratch/cscs/\$USER/moe-shaping/\$PROJECT_NAME/\$EXP_NAME
+EXP_NAME=${NAME},seed=${SEED}
+RUN_GROUP=${NAME}
+RUN_TAGS=LLM${TAGS:+,${TAGS}}
+LOG_DIR=/iopsstor/scratch/cscs/\$USER/moe-shaping/\$PROJECT_NAME/${JOB_NAME}-\$SLURM_JOB_ID
 TENSORBOARD_DIR=\$LOG_DIR/tensorboard
 CONFIGS
 
@@ -120,7 +132,7 @@ cat >> "$SCRIPT" << 'SETUP'
 mkdir -p logs $LOG_DIR $TENSORBOARD_DIR $DATASET_CACHE_DIR
 
 cd $MEGATRON_LM_DIR
-flock $MEGATRON_LM_DIR/.git-lock bash -c "cd $MEGATRON_LM_DIR && git checkout -- . && git apply $WORKDIR/patches/*.patch"
+flock $MEGATRON_LM_DIR/.git-lock bash -c "cd $MEGATRON_LM_DIR && git checkout -- . && git clean -fdq -e .git-lock && git apply $WORKDIR/patches/*.patch" || exit 1
 export PYTHONPATH=$MEGATRON_LM_DIR:$PYTHONPATH
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export TORCH_NCCL_AVOID_RECORD_STREAMS=1
@@ -161,7 +173,7 @@ NETWORK_SIZE_ARGS=(
 MOE_ARGS=(
     --num-experts ${NUM_EXPERTS}
     --moe-ffn-hidden-size ${FFN}
-    --moe-router-topk 2
+    --moe-router-topk ${TOPK}
     --moe-router-load-balancing-type none
     --moe-aux-loss-coeff 0.0
     --moe-input-jitter-eps 0.01
@@ -205,7 +217,7 @@ TRAINING
 cat >> "$SCRIPT" << 'REST'
 
 INITIALIZATION_ARGS=(
-    --seed 42
+    --seed $SEED
     --init-method-std 0.02
 )
 
@@ -227,6 +239,7 @@ LOGGING_ARGS=(
     --tensorboard-dir $TENSORBOARD_DIR
     --log-timers-to-tensorboard
     --log-memory-to-tensorboard
+    --expert-load-file $LOG_DIR/expert_load.jsonl
 )
 
 TOKENIZER_ARGS=(
@@ -280,6 +293,9 @@ cat >> "$SCRIPT" << 'FOOTER'
 
 echo "CMD: $TRAINING_CMD"
 srun -lu --mpi=pmix --network=disable_rdzv_get --environment=alps3 --cpus-per-task $SLURM_CPUS_PER_TASK --wait 60 bash -c "numactl --membind=0-3 $TRAINING_CMD"
+
+# The toy's end-of-run plots, logged to the same W&B run.
+[ -f $LOG_DIR/expert_load.jsonl ] && uv run --project $WORKDIR/.. python $WORKDIR/log_plots.py $LOG_DIR/expert_load.jsonl $LOG_DIR
 
 echo "END TIME: $(date)"
 FOOTER

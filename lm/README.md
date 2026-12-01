@@ -80,21 +80,21 @@ To re-download / re-convert, see `data/download_climbmix.sh` and
 
 Megatron-LM is a git submodule pinned to a release. Local modifications live as
 patch files in `patches/`, applied automatically by `launch.sh` before each run
-(`git checkout -- . && git apply ../patches/*.patch`). Keep each patch isolated to
+(`git checkout -- . && git clean -fd && git apply ../patches/*.patch`). Keep each patch isolated to
 one concern, with a comment header documenting intent and how to relocate the code
 if line numbers shift on a future Megatron version.
 
 Verify a patch applies cleanly:
 
 ```bash
-cd Megatron-LM && git apply --check ../patches/0001-log-tokens-per-sec-to-wandb.patch
+cd Megatron-LM && git apply --check ../patches/0001-logging.patch
 ```
 
 ### Current patches
 
 | Patch | Description |
 |-------|-------------|
-| `0001-log-tokens-per-sec-to-wandb.patch` | Logs tokens/sec/GPU to stdout, TensorBoard, W&B |
+| `0001-logging.patch` | Logs tokens/sec/GPU and the toy's metrics: `loss`, per-layer expert load, parameter count |
 
 ## Dependencies
 

@@ -1,0 +1,228 @@
+# Patch: Logging for the LM runs: tokens/sec/GPU and the toy's (src/) metrics, keyed as in the toy
+#
+# What this patch does:
+#   1. tokens/sec/GPU (training.py training_log(), inside `if cfg.logger.log_throughput`):
+#      (global_batch_size * seq_length) / (elapsed_time * world_size), to stdout and as
+#      'tokens-per-sec-per-gpu' to TensorBoard and W&B, next to the TFLOP/s throughput.
+#   2. pretrain_gpt.py loss_func(): reports the task loss as 'loss' (the toy's key) instead of
+#      'lm loss', so stdout, TensorBoard and W&B show 'loss' and 'loss validation'.
+#   3. Expert load (megatron/core/transformer/moe/expert_load.py, new): TopKRouter.routing()
+#      counts the tokens each layer assigns to each expert in training forwards, after top-k (so
+#      including any expert bias) and before token dropping. training_log() all-reduces the counts
+#      over the data(+context)-parallel group once per step and logs, with load = fraction of
+#      tokens per expert (summing to top-k), as in src/monitoring/metrics.py:
+#        load/min/layer<i>, load/max_vio/layer<i>   (i = 0-based layer index)
+#        load/max_vio/mean (MaxVio_batch, arXiv 2408.15664), load/max_vio/worst, load/min/worst
+#      Load is a ratio of counts, so recomputed router forwards don't bias it.
+#   4. --expert-load-file PATH (LoggerConfig field): appends each step's per-layer token counts
+#      (`sample_count`) and expert biases (`routing_biases`) as one JSON line, keyed like the
+#      toy's frames, for lm/log_plots.py.
+#   5. setup_model_and_optimizer(): writes num_parameters / num_trainable_parameters, summed over
+#      the model-parallel group, to the W&B summary.
+#   Assumes no tensor or expert parallelism (what launch.sh runs).
+#
+# How to fix if this patch breaks on a future Megatron version:
+#   training.py: tokens/sec goes where `throughput` is computed and logged in training_log(), the
+#   load report next to get_moe_metrics_tracker().report(...) in training_log(), the parameter
+#   count right after the model is built in setup_model_and_optimizer().
+#   router.py: the record call goes right before apply_router_token_dropping in routing().
+#   pretrain_gpt.py: the report dict at the end of loss_func().
+#   training_config.py: any LoggerConfig field becomes a CLI flag.
+#
+# Applied to: Megatron-LM core_v0.20.1.
+#
+diff --git a/megatron/core/transformer/moe/expert_load.py b/megatron/core/transformer/moe/expert_load.py
+new file mode 100644
+index 000000000..8d7fbe3ae
+--- /dev/null
++++ b/megatron/core/transformer/moe/expert_load.py
+@@ -0,0 +1,65 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++"""Per-layer expert load of the training forwards, logged once per step as in the toy."""
++
++import json
++from collections import defaultdict
++
++import torch
++
++_counts: defaultdict[int, torch.Tensor] = defaultdict(int)
++_expert_bias: dict[int, torch.Tensor] = {}
++_topk: int | None = None
++
++
++@torch.no_grad()
++def record(
++    layer_number: int, routing_map: torch.Tensor, topk: int, expert_bias: torch.Tensor | None
++) -> None:
++    """Add a micro-batch's `[num_tokens, num_experts]` boolean routing map to the layer's counts."""
++    global _topk
++    _topk = topk
++
++    _counts[layer_number] += routing_map.sum(dim=0, dtype=torch.float32)
++    if expert_bias is not None:
++        _expert_bias[layer_number] = expert_bias.detach().float().clone()
++
++
++@torch.no_grad()
++def report(group: torch.distributed.ProcessGroup) -> tuple[dict[str, float], dict | None]:
++    """All-reduce and clear the step's counts; return the load metrics and the dump."""
++    if not _counts:
++        return {}, None
++
++    layers = sorted(_counts)
++    counts = torch.stack([_counts[layer] for layer in layers])
++    torch.distributed.all_reduce(counts, group=group)
++
++    load = _topk * counts / counts.sum(dim=1, keepdim=True)
++    mean = load.mean(dim=1)
++    max_vio = ((load.amax(dim=1) - mean) / mean).tolist()
++    load_min = load.amin(dim=1).tolist()
++
++    metrics = {}
++    for i, layer in enumerate(layers):
++        metrics[f"load/min/layer{layer - 1}"] = load_min[i]
++        metrics[f"load/max_vio/layer{layer - 1}"] = max_vio[i]
++
++    metrics["load/max_vio/mean"] = sum(max_vio) / len(max_vio)
++    metrics["load/max_vio/worst"] = max(max_vio)
++    metrics["load/min/worst"] = min(load_min)
++
++    dump = {"layers": [layer - 1 for layer in layers], "sample_count": counts.tolist()}
++    if _expert_bias:
++        dump["routing_biases"] = torch.stack([_expert_bias[layer] for layer in layers]).tolist()
++
++    _counts.clear()
++    _expert_bias.clear()
++
++    return metrics, dump
++
++
++def append_dump(path: str, iteration: int, dump: dict) -> None:
++    """Append one step's token counts and biases as a JSON line."""
++    with open(path, "a") as f:
++        f.write(json.dumps({"iteration": iteration, **dump}) + "\n")
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 14365b2ce..18f0803a0 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -16,6 +16,7 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+     is_batch_invariant_mode_enabled,
+ )
+ from megatron.core.transformer.module import MegatronModule
++from megatron.core.transformer.moe import expert_load
+ from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
+ from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+ from megatron.core.transformer.moe.moe_utils import (
+@@ -1105,6 +1106,9 @@ class TopKRouter(Router):
+                 topk_indices=topk_indices,
+             )
+ 
++        if self.training and torch.is_grad_enabled():
++            expert_load.record(self.layer_number, routing_map, self.topk, self.expert_bias)
++
+         # Apply token dropping to probs and routing_map.
+         if self.config.moe_expert_capacity_factor is not None:
+             probs, routing_map = apply_router_token_dropping(
+diff --git a/megatron/training/config/training_config.py b/megatron/training/config/training_config.py
+index 59331d397..9f850f352 100644
+--- a/megatron/training/config/training_config.py
++++ b/megatron/training/config/training_config.py
+@@ -330,6 +330,10 @@ class LoggerConfig:
+     wandb_exp_name: str | None = None
+     """The wandb experiment name."""
+ 
++    expert_load_file: str | None = None
++    """Append each training step's per-layer expert token counts and expert bias to this
++    JSON-lines file."""
++
+     wandb_save_dir: str | None = None
+     """Path to save the wandb results locally."""
+ 
+diff --git a/megatron/training/training.py b/megatron/training/training.py
+index 796a83f0c..9041f5745 100644
+--- a/megatron/training/training.py
++++ b/megatron/training/training.py
+@@ -125,7 +125,7 @@ from megatron.core.tensor_parallel.gtp_parallel_layout import get_batch_parallel
+ from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
+ from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
+ from megatron.core.transformer.module import Float16Module
+-from megatron.core.transformer.moe import upcycling_utils
++from megatron.core.transformer.moe import expert_load, upcycling_utils
+ from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+ from megatron.core.transformer.moe.paged_stash import PagedStashRunner
+ from megatron.core.transformer.moe.router_trace import get_moe_router_tracer, init_moe_router_tracer
+@@ -3060,6 +3060,20 @@ def setup_model_and_optimizer(
+     model = _build_model_wrapper(wrap_with_ddp)
+     unwrapped_model = unwrap_model(model)
+ 
++    # Model size in the W&B summary, keyed as in the toy.
++    sizes = torch.tensor(
++        [
++            sum(p.nelement() for module in model for p in module.parameters()),
++            sum(p.nelement() for module in model for p in module.parameters() if p.requires_grad),
++        ],
++        device="cuda",
++    )
++    torch.distributed.all_reduce(sizes, group=mpu.get_model_parallel_group())
++    wandb_writer = get_wandb_writer()
++    if wandb_writer:
++        wandb_writer.summary["num_parameters"] = sizes[0].item()
++        wandb_writer.summary["num_trainable_parameters"] = sizes[1].item()
++
+     # Classify each GTP param's prefetch chain after model build + DDP wrap, before the
+     # first forward. Placed here (not in get_model) so it also covers the config-container
+     # builder path.
+@@ -4003,6 +4017,20 @@ def training_log(
+             pg_collection=pg_collection,
+             total_loss_dict=total_loss_dict,
+         )
++        load_metrics, load_dump = expert_load.report(
++            mpu.get_data_parallel_group(with_context_parallel=True)
++        )
++        if wandb_writer and load_metrics:
++            wandb_writer.log(load_metrics, iteration)
++        if writer:
++            for name, value in load_metrics.items():
++                writer.add_scalar(name, value, iteration)
++        if (
++            args.expert_load_file
++            and load_dump is not None
++            and torch.distributed.get_rank() == torch.distributed.get_world_size() - 1
++        ):
++            expert_load.append_dump(args.expert_load_file, iteration, load_dump)
+ 
+     # Log MTP metrics.
+     if args.mtp_num_layers is not None:
+@@ -4089,12 +4117,18 @@ def training_log(
+             elapsed_time_per_iteration * 1000.0
+         )
+         if cfg.logger.log_throughput:
++            tokens_per_sec_per_gpu = batch_size * args.seq_length / (
++                elapsed_time_per_iteration * args.world_size
++            )
+             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
++            log_string += f' tokens/sec/GPU: {tokens_per_sec_per_gpu:.0f} |'
+             if cfg.logger.log_timers_to_tensorboard:
+                 if writer:
+                     writer.add_scalar('throughput', throughput, iteration)
++                    writer.add_scalar('tokens-per-sec-per-gpu', tokens_per_sec_per_gpu, iteration)
+                 if wandb_writer:
+                     wandb_writer.log({'throughput': throughput}, iteration)
++                    wandb_writer.log({'tokens-per-sec-per-gpu': tokens_per_sec_per_gpu}, iteration)
+         if cfg.logger.log_energy:
+             energy = (energy_monitor.lap() / total_iterations) / args.world_size
+             power = energy / elapsed_time_per_iteration
+diff --git a/pretrain_gpt.py b/pretrain_gpt.py
+index ff9423581..e80236254 100644
+--- a/pretrain_gpt.py
++++ b/pretrain_gpt.py
+@@ -263,7 +263,7 @@ def loss_func(
+         loss = torch.sum(losses * loss_mask)
+ 
+         num_tokens = loss_mask.sum().clone().detach().to(torch.int)
+-        report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
++        report = {'loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+ 
+     # Check individual rank losses are not NaN prior to DP all-reduce.
+     rerun_state_machine = get_rerun_state_machine()
