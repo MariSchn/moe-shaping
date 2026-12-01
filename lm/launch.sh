@@ -22,6 +22,9 @@ MBS=${MBS:-4}
 GBS=${GBS:-256}
 SEQ_LEN=${SEQ_LEN:-4096}
 SEED=${SEED:-42}
+# Aux-loss-free load balancing (expert bias); 0 disables it. Needs ROUTER_SCORE=sigmoid.
+BIAS_UPDATE_RATE=${BIAS_UPDATE_RATE:-0}
+ROUTER_SCORE=${ROUTER_SCORE:-softmax}
 
 # ---- Model ----
 NUM_LAYERS=${NUM_LAYERS:-32}
@@ -174,8 +177,10 @@ MOE_ARGS=(
     --num-experts ${NUM_EXPERTS}
     --moe-ffn-hidden-size ${FFN}
     --moe-router-topk ${TOPK}
+    --moe-router-score-function ${ROUTER_SCORE}
     --moe-router-load-balancing-type none
     --moe-aux-loss-coeff 0.0
+    $( [ "$BIAS_UPDATE_RATE" != 0 ] && echo "--moe-router-enable-expert-bias --moe-router-bias-update-rate ${BIAS_UPDATE_RATE}" )
     --moe-input-jitter-eps 0.01
 )
 MODEL
