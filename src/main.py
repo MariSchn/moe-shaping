@@ -10,7 +10,7 @@ from training import train
 from utils import get_device, set_seed
 
 
-@hydra.main(config_path="../configs", config_name="config", version_base="1.3")
+@hydra.main(config_path="configs", config_name="config", version_base="1.3")
 def main(cfg: DictConfig) -> None:
     output_dir = HydraConfig.get().runtime.output_dir
     if cfg.wandb.enabled:
