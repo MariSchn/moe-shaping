@@ -1,6 +1,6 @@
 """The toy's end-of-run plots for an LM run: renders the per-step expert counts and biases that
 Megatron's --expert-load-file wrote with the toy's `render` into `<out_dir>/anims/` and logs them
-to the run's W&B run (from WANDB_RUN_ID, WANDB_PROJECT, WANDB_ENTITY) as the toy does.
+to the W&B run (from WANDB_RUN_ID, WANDB_PROJECT, WANDB_ENTITY), one row per layer.
 
 Usage: uv run python lm/log_plots.py <expert_load.jsonl> <out_dir>
 """
@@ -8,13 +8,13 @@ Usage: uv run python lm/log_plots.py <expert_load.jsonl> <out_dir>
 import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import wandb  # noqa: E402
 from monitoring.visualization import render  # noqa: E402
-from monitoring.wandb import log_plots  # noqa: E402
 
 
 def main(path: str, out_dir: str) -> None:
@@ -32,9 +32,19 @@ def main(path: str, out_dir: str) -> None:
         frames.append({"step": row["iteration"], "layers": layers})
 
     render(frames, os.path.join(out_dir, "anims"), animate=True)
-    wandb.init(dir=out_dir, resume="must")
-    log_plots(out_dir, ["anims"])
-    wandb.finish()
+    layer_ids = rows[0].get("layers", range(len(frames[0]["layers"])))
+    with wandb.init(dir=out_dir, resume="must") as run:
+        run.define_metric("plots/anims/*", step_metric="layer")
+        for i, layer_id in enumerate(layer_ids):
+            layer_dir = Path(out_dir) / "anims" / f"layer{i}"
+            plots = {"layer": layer_id}
+            for path in sorted(layer_dir.iterdir()):
+                key = f"plots/anims/{path.stem}"
+                if path.suffix == ".png":
+                    plots[key] = wandb.Image(str(path))
+                elif path.suffix == ".mp4":
+                    plots[key] = wandb.Video(str(path), format="mp4")
+            run.log(plots)
 
 
 if __name__ == "__main__":
