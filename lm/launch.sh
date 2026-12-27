@@ -27,6 +27,8 @@ SEED=${SEED:-42}
 ROUTER_LOAD_BALANCING_TYPE=${ROUTER_LOAD_BALANCING_TYPE:-none}
 
 BIAS_UPDATE_RATE=${BIAS_UPDATE_RATE:-0}
+BIAS_UPDATE_SCHEDULE=${BIAS_UPDATE_SCHEDULE:-constant}
+BIAS_WARMUP_ITERS=${BIAS_WARMUP_ITERS:-$(( STEPS / 10 ))}
 ROUTER_SCORE=${ROUTER_SCORE:-softmax}
 UCB_WEIGHT=${UCB_WEIGHT:-0.1}
 UCB_DISCOUNT=${UCB_DISCOUNT:-0.99}
@@ -193,7 +195,8 @@ MOE_ARGS=(
     --moe-aux-loss-coeff 0.0
     --moe-router-ucb-weight ${UCB_WEIGHT}
     --moe-router-ucb-discount ${UCB_DISCOUNT}
-    $( [ "$BIAS_UPDATE_RATE" != 0 ] && echo "--moe-router-enable-expert-bias --moe-router-bias-update-rate ${BIAS_UPDATE_RATE}" )
+    $( [ "$BIAS_UPDATE_RATE" != 0 ] && echo "--moe-router-enable-expert-bias --moe-router-bias-update-rate ${BIAS_UPDATE_RATE} --moe-router-bias-update-schedule ${BIAS_UPDATE_SCHEDULE}" )
+    $( [ "$BIAS_UPDATE_SCHEDULE" = cosine ] && echo "--moe-router-bias-warmup-iters ${BIAS_WARMUP_ITERS}" )
     --moe-input-jitter-eps 0.01
 )
 MODEL

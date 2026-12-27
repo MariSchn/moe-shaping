@@ -1,0 +1,53 @@
+# Beam Technical Report, Eq. 2.3: hold the expert bias update rate at its peak
+# through an independent bias warmup, then decay it to zero. Look for TrainingConfig and the
+# training loop's args.curr_iteration assignment before gradient finalization.
+diff --git a/megatron/training/config/training_config.py b/megatron/training/config/training_config.py
+--- a/megatron/training/config/training_config.py
++++ b/megatron/training/config/training_config.py
+@@ -70,6 +70,12 @@ class TrainingConfig:
+     """Total number of samples to train over all training runs.
+     Note that either train_iters or train_samples should be provided."""
+
++    moe_router_bias_update_schedule: Literal["constant", "cosine"] = "constant"
++    """For cosine, hold the expert bias update rate through bias warmup, then decay to zero."""
++
++    moe_router_bias_warmup_iters: int = 0
++    """Number of iterations to hold the peak bias update rate before cosine decay."""
++
+     exit_interval: int | None = None
+     """Exit the program after the iteration is divisible by this value."""
+
+diff --git a/megatron/training/training.py b/megatron/training/training.py
+--- a/megatron/training/training.py
++++ b/megatron/training/training.py
+@@ -4909,6 +4909,19 @@ def train(
+
+     # Iterations.
+     iteration = args.iteration
++    if args.moe_router_bias_update_schedule == "cosine":
++        if (
++            not config.moe_router_enable_expert_bias
++            or config.moe_router_load_balancing_type == "discounted_ucb"
++        ):
++            raise ValueError("Cosine bias updates require aux-loss-free expert bias.")
++        if args.train_samples is not None:
++            raise ValueError("Cosine bias updates require iteration-based training.")
++        if not 0 <= args.moe_router_bias_warmup_iters < args.train_iters:
++            raise ValueError("Bias warmup must be nonnegative and shorter than training.")
++        bias_peak = config.moe_router_bias_update_rate
++        bias_decay_iters = args.train_iters - args.moe_router_bias_warmup_iters
++
+     # Make sure rerun_state_machine has the right iteration loaded from checkpoint.
+     rerun_state_machine = get_rerun_state_machine()
+     if rerun_state_machine.current_iteration != iteration:
+@@ -5277,5 +5290,10 @@ def train(
+             continue
+
+         args.curr_iteration = iteration
++        if args.moe_router_bias_update_schedule == "cosine":
++            progress = max(0, iteration + 1 - args.moe_router_bias_warmup_iters) / bias_decay_iters
++            config.moe_router_bias_update_rate = (
++                0.5 * bias_peak * (1 + math.cos(math.pi * progress))
++            )
+         # For GRPO, we keep the data for a few epochs. DeepSeekMath paper calls this number $\mu$.
+         # It is similar to a PPO epoch.
