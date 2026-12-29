@@ -1,0 +1,5 @@
+# Auxiliary loss-free Quantile Balancing (Kimi K3).
+_target_: model.router.QuantileBalancingRouter
+_partial_: true
+hidden_dim: null
+num_layers: 1

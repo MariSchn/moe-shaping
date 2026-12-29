@@ -206,6 +206,43 @@ class LoadBalancingRouter(MLPRouterWithBonus):
         self.step += 1
 
 
+class QuantileBalancingRouter(MLPRouterWithBonus):
+    def __init__(
+        self,
+        input_dim: int,
+        num_experts: int,
+        top_k: int,
+        hidden_dim: int | None = None,
+        num_layers: int = 1,
+    ):
+        super().__init__(
+            input_dim, num_experts, top_k, "sigmoid", hidden_dim, num_layers
+        )
+
+    def scores(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        gating_scores = self.scorer(x).sigmoid()
+        return gating_scores, gating_scores + self.bonus(x)
+
+    def gate_weights(self, scores: torch.Tensor) -> torch.Tensor:
+        return scores / scores.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+
+    @torch.no_grad()
+    def update_bonus(
+        self, x: torch.Tensor, selected_experts: torch.Tensor, counts: torch.Tensor
+    ) -> None:
+        if self.top_k == self.num_experts:
+            return
+
+        gating_scores, selection_scores = self.scores(x)
+        cutoff = selection_scores.topk(self.top_k + 1, dim=-1).values[:, -1:]
+        margins = gating_scores - cutoff
+
+        # The (target load + 1)-th largest margin leaves at most target load above it.
+        target_load = x.shape[0] * self.top_k // self.num_experts
+        bias = -margins.kthvalue(x.shape[0] - target_load, dim=0).values
+        self.routing_biases.copy_(bias - bias.mean())
+
+
 class UCBRouter(MLPRouterWithBonus):
     """UCB's exploration bonus ucb_weight * sqrt(2 log t / N), with t the tokens and
     N the expert's pulls so far. Infinite while N = 0.
